@@ -8,7 +8,7 @@ const execPromise = util.promisify(exec);
 
 // ================= CONFIGURATION =================
 const CONFIG = {
-  IP: '192.168.2.206',
+  IP: '192.168.29.206',
   USER: 'Admin',
   PASS: 'admin',
   SCREEN_NAME: 'Puppeteer',
