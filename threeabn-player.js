@@ -27,9 +27,15 @@ const MPV_START_LAG = 8;      // estimated seconds for mpv to start and IPC to c
 const SLOT_DELAY_SECONDS = 2 * 3600;  // 2 hours behind current time
 const SCHED_TMP_DIR = '/tmp/3abn-sched';
 const RECORD_BASE = path.join(os.homedir(), '0Radio', '3abn');
-const MUSIC_BASE = path.join(os.homedir(), '0Radio', 'RadioMusic');
-const SONG_CACHE_FILE = path.join(MUSIC_BASE, 'song_cache.json');
-const RAND_QUEUE_FILE = path.join(MUSIC_BASE, 'randsongs.json');
+// Filler music: Christmas music throughout December, regular music the rest
+// of the year. Evaluated on each use (not just at startup) so a daemon that
+// runs across the Nov 30 / Dec 31 boundary switches without a restart.
+function musicBase(date = new Date()) {
+  const folder = date.getMonth() === 11 ? 'ChristmasMusic' : 'RadioMusic';
+  return path.join(os.homedir(), '0Radio', folder);
+}
+function songCacheFile() { return path.join(musicBase(), 'song_cache.json'); }
+function randQueueFile() { return path.join(musicBase(), 'randsongs.json'); }
 const OVERRIDE_BASE = path.join(os.homedir(), '0Radio');
 const OVERRIDE_FILE = path.join(OVERRIDE_BASE, 'overrides.json');
 
@@ -203,17 +209,32 @@ class SongLibrary {
   constructor() {
     this.cache = {}; // file -> duration
     this.queue = [];
+    this.base = musicBase();
   }
 
   async loadCache() {
+    this.base = musicBase();
+    this.cache = {};
+    this.queue = [];
     try {
-      if (fs.existsSync(SONG_CACHE_FILE)) {
-        this.cache = JSON.parse(await fsp.readFile(SONG_CACHE_FILE, 'utf-8'));
+      if (fs.existsSync(songCacheFile())) {
+        this.cache = JSON.parse(await fsp.readFile(songCacheFile(), 'utf-8'));
       }
-      if (fs.existsSync(RAND_QUEUE_FILE)) {
-        this.queue = JSON.parse(await fsp.readFile(RAND_QUEUE_FILE, 'utf-8'));
+      if (fs.existsSync(randQueueFile())) {
+        const queued = JSON.parse(await fsp.readFile(randQueueFile(), 'utf-8'));
+        // Drop any stale entries from the other season's folder.
+        this.queue = queued.filter(f => f.startsWith(this.base + path.sep));
       }
     } catch (e) { }
+    log(`Filler music folder: ${this.base} (${this.queue.length} songs queued)`);
+  }
+
+  // Switch folders when December starts/ends while the daemon keeps running.
+  async reloadIfSeasonChanged() {
+    if (musicBase() !== this.base) {
+      log(`Season changed, switching filler music folder: ${this.base} -> ${musicBase()}`);
+      await this.loadCache();
+    }
   }
 
   async getDuration(file) {
@@ -223,7 +244,7 @@ class SongLibrary {
       const dur = parseFloat(stdout.trim());
       if (!isNaN(dur)) {
         this.cache[file] = dur;
-        fsp.writeFile(SONG_CACHE_FILE, JSON.stringify(this.cache, null, 2)).catch(() => { });
+        fsp.writeFile(songCacheFile(), JSON.stringify(this.cache, null, 2)).catch(() => { });
         return dur;
       }
     } catch (e) { }
@@ -231,12 +252,13 @@ class SongLibrary {
   }
 
   async getNextRandomSong() {
+    await this.reloadIfSeasonChanged();
     if (!this.queue.length) {
       log('Queue empty, scanning music library...');
       await this.rescan();
     }
     const next = this.queue.shift();
-    await fsp.writeFile(RAND_QUEUE_FILE, JSON.stringify(this.queue, null, 2));
+    await fsp.writeFile(randQueueFile(), JSON.stringify(this.queue, null, 2));
 
     let dur = this.cache[next];
     if (!dur) {
@@ -244,7 +266,7 @@ class SongLibrary {
       if (dur > 0) {
         this.cache[next] = dur;
         // Best effort save
-        fsp.writeFile(SONG_CACHE_FILE, JSON.stringify(this.cache, null, 2)).catch(e => { });
+        fsp.writeFile(songCacheFile(), JSON.stringify(this.cache, null, 2)).catch(e => { });
       }
     }
 
@@ -262,14 +284,15 @@ class SongLibrary {
       }
       return files;
     };
-    const all = await walk(MUSIC_BASE);
+    this.base = musicBase();
+    const all = await walk(this.base);
     // Shuffle
     for (let i = all.length - 1; i > 0; i--) {
       const j = Math.floor(Math.random() * (i + 1));
       [all[i], all[j]] = [all[j], all[i]];
     }
     this.queue = all;
-    await fsp.writeFile(RAND_QUEUE_FILE, JSON.stringify(this.queue, null, 2));
+    await fsp.writeFile(randQueueFile(), JSON.stringify(this.queue, null, 2));
     log(`Queued ${all.length} songs.`);
   }
 }
