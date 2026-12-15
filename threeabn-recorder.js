@@ -83,7 +83,10 @@ async function loadOffset() {
 async function saveOffset(val) {
   try {
     STREAM_OFFSET_SECONDS = val;
-    await fsp.writeFile(OFFSET_FILE, JSON.stringify({ offset: val, lastUpdated: new Date().toISOString() }, null, 2));
+    // Atomic write (temp + rename) so a crash mid-write cannot corrupt offset.json.
+    const tmpFile = OFFSET_FILE + '.tmp';
+    await fsp.writeFile(tmpFile, JSON.stringify({ offset: val, lastUpdated: new Date().toISOString() }, null, 2));
+    await fsp.rename(tmpFile, OFFSET_FILE);
     log(`Saved new STREAM_OFFSET_SECONDS: ${val}`);
   } catch (e) {
     log('Error saving offset.json:', e.message);
@@ -676,25 +679,29 @@ async function runLoop() {
               log(`[Atomic] Error finalizing ${toFinalize.outFile}: ${e.message}`);
               return;
             }
-            // Async analysis of the file we just finished
-            // Only analyze if it finishes at the end of the hour
-            if (toFinalize.endTime % 3600 === 0) {
+            // Async analysis of the file we just finished.
+            // Only analyze files that START at a top-of-hour boundary: the
+            // DTMF "#4" sync tone lands in the FIRST 60 seconds of such a
+            // file (observed 10-12s in). The old code searched the last 60s
+            // of files ending at the hour, so it never calibrated.
+            const slotStart = toFinalize.endTime - toFinalize.scheduledDuration;
+            if (slotStart % 3600 === 0) {
               analyzeFileForDTMF(toFinalize.outFile, 60000).then(tones => {
                 if (tones && tones.length > 0) {
-                  // Guardrails: Only count the LAST #4 tone, and only if it's in the last minute
-                  const relevantTones = tones.filter(t => t.digit === '#4' && t.fromEnd < 60);
-                  const tone = relevantTones[relevantTones.length - 1];
+                  // First "#4" within the first 60 seconds of the file.
+                  const tone = tones.find(t => t.digit === '#4' && t.timestamp < 60);
 
                   if (tone) {
-                    const drift = tone.fromEnd - 20;
+                    // The recorder runs ahead of the stream clock, so the
+                    // correction sign is reversed: tone later than the 11s
+                    // target means the offset must decrease.
+                    // delta = -(p - 11), clamped to +/-60s (mirrors streamrec3abn).
+                    const p = tone.timestamp;
+                    let delta = -(p - 11);
+                    const clamped = Math.abs(delta) > 60;
+                    if (clamped) delta = Math.sign(delta) * 60;
 
-                    // Guardrail: Never adjust the offset by more than 60 seconds
-                    if (Math.abs(drift) > 60) {
-                      log(`[Calibration] Ignoring large drift: ${drift.toFixed(2)}s. No adjustment made.`);
-                      return;
-                    }
-
-                    let newOffset = STREAM_OFFSET_SECONDS + drift;
+                    let newOffset = STREAM_OFFSET_SECONDS + delta;
 
                     // Normalization: Ensure offset stays within [-1800, 1800] range.
                     // This "snaps" any hour-long jumps back to the correct hour.
@@ -702,8 +709,10 @@ async function runLoop() {
                     if (newOffset < 0) newOffset += 3600;
                     newOffset = Math.round((newOffset - 1800) * 10) / 10;
 
-                    log(`[Calibration] Detected #4 at ${tone.fromEnd}s from end. Drift: ${drift.toFixed(2)}s. Adjusting offset: ${STREAM_OFFSET_SECONDS} -> ${newOffset}`);
+                    log(`[Calibration] #4 at p=${p.toFixed(2)}s (first 60s), delta=${delta >= 0 ? '+' : ''}${delta.toFixed(2)}s${clamped ? ' (clamped)' : ''}: offset ${STREAM_OFFSET_SECONDS} -> ${newOffset}`);
                     saveOffset(newOffset).catch(e => log('Calibration Save Error:', e));
+                  } else {
+                    log(`[Calibration] #4 detected but outside first 60s; no adjustment.`);
                   }
                 }
               }).catch(e => log('DTMF Error:', e));
