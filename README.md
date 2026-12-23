@@ -38,6 +38,7 @@ Each service is configured via constants at the top of its respective JavaScript
 *   `RECORD_BASE`: Directory where recordings are saved (default: `~/0Radio/3abn`).
 *   `SCHED_TMP_DIR`: Temporary storage for schedule JSONs (default: `/tmp/3abn-sched`).
 *   `GRACE_PERIOD_SECONDS`: Allowable delay before skipping a recording (self-tuning).
+*   Free-space guard (`free-space-guard.js`): when free space on the `RECORD_BASE` filesystem drops below `THREEABN_MIN_FREE_GB` (default 1.5 GiB), the oldest recordings are deleted (older duplicates of a program code first; never today's/current/upcoming files or `offset.json`) until `THREEABN_TARGET_FREE_GB` (default 2.5 GiB) is free. Checked at startup, every `THREEABN_FREE_CHECK_INTERVAL_MINUTES` (default 15), and before each recording. `THREEABN_MIN_FREE_GB=0` disables it; `THREEABN_FREE_GUARD_DRY_RUN=1` logs what would be deleted without deleting.
 
 ### threeabn-player.js
 *   `SLOT_DELAY_SECONDS`: Time shift delay in seconds (default: `7200` = 2 hours).

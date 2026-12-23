@@ -15,6 +15,7 @@ import path from 'path';
 import os from 'os';
 import puppeteer from 'puppeteer';
 import { analyzeFileForDTMF, getFileDuration } from './dtmf-analyzer.js';
+import { enforceFreeSpace, freeSpaceConfigFromEnv, formatBytes } from './free-space-guard.js';
 
 const fsp = fs.promises;
 
@@ -35,6 +36,15 @@ const STREAM_URL = 'https://war.streamguys1.com:7185/live';
 
 // Where to store schedule JSON files.
 const SCHED_TMP_DIR = '/tmp/3abn-sched';
+
+// Free-space guard (see free-space-guard.js): when free space on the
+// RECORD_BASE filesystem drops below the trigger, oldest recordings are
+// deleted until the recovery target is reached. Defaults (trigger
+// 1.5 GiB, target 2.5 GiB, check every 15 min) are inert on radiotower
+// and keep a small disk (e.g. the Chromebook clone) from filling up.
+// Override via THREEABN_MIN_FREE_GB / THREEABN_TARGET_FREE_GB /
+// THREEABN_FREE_CHECK_INTERVAL_MINUTES / THREEABN_FREE_GUARD_DRY_RUN.
+const FREE_SPACE = freeSpaceConfigFromEnv();
 
 // ======================== UTILS ==========================
 
@@ -418,6 +428,29 @@ async function stopRecording(child) {
 // ======================== CLEANUP ==========================
 
 /**
+ * Run the free-space guard over RECORD_BASE. No-op (one statfs call, no
+ * log output) while space is plentiful; when space is low it deletes
+ * the oldest eligible recordings, never today's/current/upcoming
+ * files or offset.json. Never throws into the recording loop.
+ */
+async function checkFreeSpace(protectedPaths = [], reason = 'check') {
+  try {
+    return await enforceFreeSpace({
+      baseDir: RECORD_BASE,
+      minFreeBytes: FREE_SPACE.minFreeBytes,
+      targetFreeBytes: FREE_SPACE.targetFreeBytes,
+      dryRun: FREE_SPACE.dryRun,
+      protectedPaths,
+      reason,
+      log,
+    });
+  } catch (e) {
+    log('[FreeSpace] Check failed:', e.message);
+    return null;
+  }
+}
+
+/**
  * Removes older files with the same program code, keeping only the most recent one.
  */
 async function cleanupProgramDuplicates(code, keepFile) {
@@ -527,6 +560,32 @@ async function runLoop() {
 
   // Load persistent offset
   await loadOffset();
+
+  // Free-space guard: report configuration, free space up front if the
+  // disk is already low, then re-check periodically. The main loop can
+  // sleep for a whole program slot, so the periodic check runs on its
+  // own timer rather than in the loop.
+  if (FREE_SPACE.minFreeBytes > 0) {
+    log(`[FreeSpace] Guard on: trigger < ${formatBytes(FREE_SPACE.minFreeBytes)} free, ` +
+        `recover to ${formatBytes(FREE_SPACE.targetFreeBytes)}, ` +
+        (FREE_SPACE.intervalMinutes > 0
+          ? `periodic check every ${FREE_SPACE.intervalMinutes} min`
+          : 'periodic check off') +
+        `${FREE_SPACE.dryRun ? ' [DRY RUN]' : ''}.`);
+  } else {
+    log('[FreeSpace] Guard disabled (THREEABN_MIN_FREE_GB=0).');
+  }
+  await checkFreeSpace([], 'startup');
+  if (FREE_SPACE.intervalMinutes > 0) {
+    const freeSpaceTimer = setInterval(() => {
+      const protectedPaths = currentRecording
+        ? [currentRecording.tempFile, currentRecording.outFile]
+        : [];
+      checkFreeSpace(protectedPaths, 'periodic')
+        .catch(e => log('[FreeSpace] Periodic check error:', e.message));
+    }, FREE_SPACE.intervalMinutes * 60 * 1000);
+    if (freeSpaceTimer.unref) freeSpaceTimer.unref();
+  }
 
   // Initial fetch of Today and background fetch of Tomorrow
   const nowStart = new Date();
@@ -641,15 +700,26 @@ async function runLoop() {
 
         log(`Starting ${activeItem.program_code} (Delay: ${secondsPastStart}s). Duration adjusted: ${adjustDuration}s (Ideal: ${idealDuration}s)`);
 
-        // Make directory
         const dParts = todayStr.split('-');
         const recDir = path.join(RECORD_BASE, dParts[0], dParts[1], dParts[2]);
-        await fsp.mkdir(recDir, { recursive: true });
 
         // Filename: using ideal slot duration for consistency in naming
         const hour = String(Math.floor(activeItem.secondsSinceMidnight / 3600)).padStart(2, '0');
         const outFile = path.join(recDir, `${hour}-${activeItem.program_code || 'UNK'}-${idealDuration}.mp3`);
         const tempFile = outFile + '.tmp';
+
+        // Free-space guard before recording: a no-op while space is
+        // plentiful; if the disk is low it frees space first (the
+        // current and upcoming recordings are explicitly protected).
+        await checkFreeSpace(
+          [tempFile, outFile,
+           currentRecording && currentRecording.tempFile,
+           currentRecording && currentRecording.outFile].filter(Boolean),
+          'pre-recording');
+
+        // Make directory (after the guard, so its empty-directory
+        // sweep cannot remove the directory we are about to use)
+        await fsp.mkdir(recDir, { recursive: true });
 
         // Start
         const p = startRecording(tempFile);
