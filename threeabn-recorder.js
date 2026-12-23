@@ -185,6 +185,11 @@ class ScheduleManager {
     const browser = await puppeteer.launch({
       headless: 'new',
       ignoreHTTPSErrors: true,
+      // Allow system Chromium (e.g. arm64 Chromebook, where Puppeteer's
+      // bundled Chrome has no linux-arm64 build) via env var.
+      ...(process.env.PUPPETEER_EXECUTABLE_PATH
+        ? { executablePath: process.env.PUPPETEER_EXECUTABLE_PATH }
+        : {}),
       args: ['--no-sandbox', '--ignore-certificate-errors'],
     });
 
